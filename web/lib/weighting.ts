@@ -9,7 +9,7 @@ import type { RecommendationRow, WorkloadPurpose } from "@/lib/types";
  * Two criteria per purpose:
  *  - online : cost = hourly price, other = latency T (P90 of one batch run at
  *             the operating batch). Throughput is not a criterion: every
- *             passing instance carries the demand within the target load.
+ *             passing instance has predicted throughput covering the demand.
  *  - offline: cost = cost per request (hourly price / throughput), other =
  *             time per request (1 / throughput at the operating batch).
  *
