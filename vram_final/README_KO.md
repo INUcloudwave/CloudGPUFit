@@ -12,6 +12,7 @@
 3. **할당자 재생**: 적재 요청 → 실행 요청 4회(warmup 3 + 측정 1)를 xMem `CachingAllocator`(commit 1ee4bd08, 원본 무수정, 실행 때마다 sha256 검사)에 재생한다.
    - 새 세그먼트 내림차순 주소, 첫 GEMM 출력 직후 cuBLAS 작업 공간, GPU별 실효 용량(재시도·OOM 재현) — `cgf680/replay3.py`
    - 합성곱 모델: CPU 합성곱 라이브러리 버퍼 제거 + GPU 세대별 cuDNN 측정 표 + cuBLASLt 1 MiB + max_pool2d 인덱스 — `final_eval_pergpu.py`와 같은 규칙
+   - 합성곱 모델이 GPU 용량을 넘을 때: cuDNN 대체 계획(작업 공간이 작은 다음 후보로 바꿈)까지 재현 — `cgf680/replay5.py`, `results/reserved_v3/fallback/` 규칙. 용량이 충분하면 결과는 위와 같다(108/108).
 4. **VRAM(GPU) = 예측 reserved + outside(GPU 종류별 실측 상수)**
 
 | AWS | GPU | outside | cuDNN 표 |
@@ -31,6 +32,7 @@
 | `cgf680/*.py` | 프로토콜, 요청 기록, FP16 환산, 층 구분, 적재 합성, 재생, GPU 규칙 | `inuos/03-fp16-cpu-prediction/src/cgf680/` 그대로 복사 |
 | `cgf_xmem_check.py` | xMem 원본 검사 | `inuos/02-reserved-diag/src/cgf_diag/replay.py`의 `verify_xmem` |
 | `data/gpu_profiles.json` | GPU별 용량·outside·cuBLAS 규칙 입력 | `manifest/gpu_profiles.json` (5c39458) |
+| `data/cudnn_candidates/*.json` | 세대별 cuDNN 후보 계획 전체의 작업 공간(휴리스틱 순서)과 측정 끝 상태. 대체 계획 재생용 | 위와 같은 probe 파일의 `candidates`·`end` |
 | `data/cudnn/*.json` | 세대별 cuDNN 1순위 작업 공간 (형태 4,206개) | `cudnn_version/inugpu_20261123/probe_rtx3090_cudnn9.1.0.jsonl`, `cudnn_fit/pergpu/probes/probe_{aws-g6.xlarge,aws-g4dn.xlarge,g7e}.jsonl` |
 | `data/xmem-allocator-lock.json` | xMem 파일 sha256 | `provenance/xmem-allocator-lock.json` |
 
@@ -48,3 +50,7 @@
 - 오프라인 확인이라 가중치는 실제 config로 만든 임의 가중치를 썼다. 요청 크기와 순서는 가중치 값과 무관하다(생성 길이 고정).
 - 측정한 cuDNN 표에 없는 합성곱 형태가 나오면 작업 공간을 0으로 두고 경고를 낸다(과소예측 가능).
 - 큰 모델은 CPU RAM이 많이 필요하다. 시연은 작은 모델·배치로 하는 것이 빠르다.
+
+## 대체 계획 재생 확인 (2026-11-27)
+
+`results/reserved_v3/fallback/cap_predictions_preregistered.jsonl`(RTX 3090 상한 실측과 15/15 일치한 사전 등록 예측) 중 ResNet-50 b128 r512 7개 지점을 이 예측기의 스트림 생성(`conv_model_stream_fallback`, Ampere 후보 목록)으로 다시 계산했다. 7개 모두 reserved·allocated가 같았다(6,170 MiB: 6,168 / 4,091.1, 5,130~4,642 MiB: 4,630 / 3,835.1, 4,610 MiB: OOM). 대체 계획이 없으면 5,130~4,642 MiB 5개 지점이 OOM으로 판정된다. regnet 8개 지점은 층 구분 파일이 저장소에 없어 다시 계산하지 않았다.

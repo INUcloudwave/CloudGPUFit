@@ -44,7 +44,7 @@ for p in (str(XMEM_ROOT), str(HERE)):
 
 import numpy as np  # noqa: E402
 
-PREDICTION_VERSION = "cpu-trace-xmem-final-20261126"
+PREDICTION_VERSION = "cpu-trace-xmem-final-20261127"
 DATA = HERE / "data"
 MIB = 1 << 20
 GIB = 1 << 30
@@ -374,6 +374,46 @@ def conv_model_stream(tr, table):
                                                                      "conv_shapes_missing_in_table": missing}
 
 
+def load_cudnn_candidates(name):
+    d = json.loads((DATA / "cudnn_candidates" / f"{name}.json").read_text())
+    return {tuple(r[:10]): r[10] for r in d["rows"]}
+
+
+def conv_model_stream_fallback(tr, cands):
+    """Same stream as conv_model_stream, but each conv call's workspace is a replay5 action-2 entry that points at the
+    conv shape's candidate list (results/reserved_v3/fallback/fallback_eval.py streams()). replay5 uses candidate 1
+    while it fits; under memory pressure it switches to the next candidate like PyTorch 2.6 / cuDNN (Conv_v8.cpp)."""
+    lab = tr["labels"]
+    act, size, aid = tr["act"], tr["size"], tr["aid"]
+    layer, func, call, conv = lab["layer"], lab["func"], lab["call"], lab["conv"]
+    conv_funcs = {"conv2d", "conv1d", "conv3d", "_convolution", "convolution"}
+    drop = {aid[i] for i in range(len(act)) if act[i] == 1 and layer[i] == 1
+            and (func[i] in conv_funcs or func[i] == "max_pool2d")}
+    A, S, K, nxt, seen, wr, keys = [], [], [], -1, set(), None, []
+    for i in range(len(act)):
+        if tr["ws_rel"] is not None and i == tr["ws_rel"]:
+            wr = len(A)
+        if aid[i] in drop:
+            continue
+        A.append(act[i]); S.append(size[i]); K.append(aid[i])
+        c = call[i]
+        is_conv = func[i] in conv_funcs
+        if act[i] == 1 and layer[i] == 0 and c not in seen and (is_conv or func[i] in ("linear", "max_pool2d")):
+            seen.add(c)
+            if is_conv and c in conv:
+                key = conv_key(conv[c])
+                if key not in keys:
+                    keys.append(key)
+                A.append(2); S.append(keys.index(key)); K.append(0)
+                continue
+            w = MIB if func[i] == "linear" else (4 * int(size[i]) if func[i] == "max_pool2d" else 0)
+            if w:
+                A += [1, 0]; S += [w, w]; K += [nxt, nxt]; nxt -= 1
+    if tr["ws_rel"] is not None and wr is None:
+        wr = len(A)
+    return {"load": tr["load"], "act": A, "size": S, "aid": K}, wr, [cands.get(k, [0]) for k in keys]
+
+
 def is_conv_model(tr):
     """Conv-model recipe for vision models with real conv stacks; a ViT has a single patch-embedding conv and was
     validated with the plain stream (LLM/ViT group)."""
@@ -381,11 +421,11 @@ def is_conv_model(tr):
 
 
 def predict_gpus(tr, profiles):
-    from cgf680 import replay3
+    from cgf680 import replay3, replay5
     from cgf680.gpu_rules import cublas_workspace
     results, cache, notes = {}, {}, []
     conv = is_conv_model(tr)
-    tables = {}
+    tables, fallback_streams = {}, {}
     for key, (family, table_name) in GPUS.items():
         p = profiles[key]
         ws = cublas_workspace(p["gpu_name"], p.get("compute_capability"), p.get("runtime_torch", "2.6.0"))
@@ -411,8 +451,22 @@ def predict_gpus(tr, profiles):
             row.update(cinfo)
         if inf.get("oom"):
             raise RuntimeError(f"unbounded replay hit OOM: {inf['oom']}")
+        fallbacks = 0
         if inf["max_reserved"] <= cap:
             reserved, retry, oom = inf["m0_start_reserved"], False, False
+        elif conv:
+            # memory pressure on a conv model: cuDNN plan fallback (replay5). With enough memory replay5 equals
+            # replay3 with candidate-1 workspaces (108/108 conditions), so it is only needed here.
+            if table_name not in fallback_streams:
+                fallback_streams[table_name] = conv_model_stream_fallback(tr, load_cudnn_candidates(table_name))
+            s5, w5, cl = fallback_streams[table_name]
+            r = replay5.replay(s5, cap, cl, "descending", w5, ws["bytes"])
+            if r["oom"]:
+                reserved, retry, oom = None, False, True
+            else:
+                # the unbounded replay needs more than cap, so this run released cached segments (retry) to fit
+                reserved, retry, oom = r["m0_start_reserved"], True, False
+                fallbacks = len(r["fallback"]["keys"])
         else:
             r = replay3.replay(st, cap, "descending", wr, ws["bytes"])
             if r["oom"]:
@@ -424,7 +478,7 @@ def predict_gpus(tr, profiles):
                        note="할당자 시뮬레이션에서 이 GPU의 사용 가능 용량을 넘어 OOM")
         else:
             row.update(status="ok", reserved_bytes=int(reserved), allocated_peak_bytes=int(inf["max_allocated"]),
-                       allocator_retry=bool(retry), estimated_nvml_bytes=int(reserved) + outside,
+                       allocator_retry=bool(retry), cudnn_plan_fallbacks=fallbacks, estimated_nvml_bytes=int(reserved) + outside,
                        required_vram_bytes=int(reserved) + outside,
                        required_vram_gb=round((int(reserved) + outside) / GIB, 3))
         results[p["gpu_name"]] = row
