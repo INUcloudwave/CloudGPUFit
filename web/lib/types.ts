@@ -89,24 +89,31 @@ export interface XMemBreakdownBytes {
 }
 
 export interface GpuMemoryRequirement {
-  status: "ok" | "unsupported_dtype" | "uncalibrated_gpu";
+  /** gpu_oom: the allocator simulation runs out of this GPU's usable memory. */
+  status: "ok" | "gpu_oom" | "unsupported_dtype" | "uncalibrated_gpu";
   gpu: string;
+  /** AWS instance family of this GPU (g4dn, g5, g6, g6e, g7, g7e). */
+  aws_family?: string;
+  architecture?: string;
+  reserved_bytes?: number | null;
   estimated_nvml_bytes?: number;
-  required_vram_bytes?: number;
+  required_vram_bytes?: number | null;
   outside_estimate_bytes?: number;
-  outside_observed_upper_bytes?: number;
-  calibration_id?: string;
+  cuda_total_memory_bytes?: number;
+  allocator_retry?: boolean;
+  cudnn_table?: string | null;
 }
 
 export interface XMemResult {
   prediction_version: string;
   predicted_allocated_bytes: number;
   predicted_reserved_bytes: number;
-  required_vram_scope: "target_process" | "maximum_among_calibrated_gpus";
+  required_vram_scope: string;
   gpu_requirements: Record<string, GpuMemoryRequirement>;
   required_vram_gb: number;
   required_vram_bytes: number;
-  breakdown_bytes: XMemBreakdownBytes;
+  cpu_mode?: "fp16_real" | "fp32_shadow";
+  breakdown_bytes: Record<string, number | null>;
   warnings: string[];
   elapsed_seconds: number;
 }

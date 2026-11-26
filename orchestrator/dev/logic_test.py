@@ -81,18 +81,25 @@ specs = instance_filter.supported_instances("eager", tmp)
 cands = instance_filter.filter_instances(2.0, "r", None, catalog, supported=specs)
 names = [c["instance_type"] for c in cands]
 check("g7.2xlarge" in names, "g7.2xlarge is a candidate")
-check(set(INSTALLED["eager"]) <= set(names), "every installed target is a candidate")
-check(len(instance_filter.SUPPORTED_GPU_INSTANCES) == 26 and "g5g.xlarge" not in instance_filter.SUPPORTED_GPU_INSTANCES
+check(set(INSTALLED["eager"]) - {"gr6.4xlarge"} <= set(names), "every installed target (except gr6) is a candidate")
+check("gr6.4xlarge" not in names and not any(n.startswith("gr6") for n in instance_filter.SUPPORTED_GPU_INSTANCES),
+      "gr6 is not offered (supported set: g4dn, g5, g6, g6e, g7, g7e)")
+check(len(instance_filter.SUPPORTED_GPU_INSTANCES) == 24 and "g5g.xlarge" not in instance_filter.SUPPORTED_GPU_INSTANCES
       and "g6.2xlarge" in instance_filter.SUPPORTED_GPU_INSTANCES,
-      "instance list = original minus g5g, plus g7.2xlarge (26)")
+      "instance list = original minus g5g and gr6, plus g7.2xlarge (24)")
 check("g5g.xlarge" not in names, "g5g excluded")
 check({"g6.2xlarge", "g6.16xlarge"} <= set(names), "unmeasured same-family sizes offered via proxy")
-check(specs["g6.2xlarge"]["latency_proxy_of"] == "g6.xlarge" and specs["gr6.8xlarge"]["latency_proxy_of"] == "gr6.4xlarge"
+check(specs["g6.2xlarge"]["latency_proxy_of"] == "g6.xlarge"
       and specs["g7e.4xlarge"]["latency_proxy_of"] == "g7e.2xlarge", "proxy borrows the same-family target")
 check(specs["g7e.4xlarge"]["latency_scale"] == 1.0 and specs["g6.16xlarge"]["latency_scale"] == 1.0,
       "no vCPU latency scaling for same-GPU sizes (report §7.2)")
 check(next(c for c in cands if c["instance_type"] == "g7.2xlarge")["gpu_vram_gb"] == 32, "g7.2xlarge = 32 GB GPU")
-check(next(c for c in cands if c["instance_type"] == "gr6.4xlarge")["gpu_name"] == "NVIDIA L4", "gr6 resolved via size_profile family g6")
+req = {"NVIDIA T4": {"status": "ok", "required_vram_bytes": 1 << 30, "aws_family": "g4dn"},
+       "NVIDIA L40S": {"status": "ok", "required_vram_bytes": 1 << 30, "aws_family": "g6e"},
+       "NVIDIA RTX PRO 6000 Blackwell Server Edition": {"status": "gpu_oom", "required_vram_bytes": None, "aws_family": "g7e"}}
+by_req = {c["instance_type"] for c in instance_filter.filter_instances(0, "r", None, catalog, supported=specs, gpu_requirements=req)}
+check("g4dn.xlarge" in by_req and "g6e.xlarge" in by_req and "g7e.2xlarge" not in by_req and "g5.xlarge" not in by_req,
+      "per-GPU VRAM rows: T4 spelled Tesla/NVIDIA, gpu_oom and missing GPUs excluded")
 
 big = [c["instance_type"] for c in instance_filter.filter_instances(40.0, "r", None, catalog, supported=specs)]
 check({c.split(".")[0] for c in big} == {"g6e", "g7e"}, "VRAM filter")

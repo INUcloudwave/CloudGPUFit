@@ -6,8 +6,8 @@ queue system.
 
 After a VRAM prediction succeeds, process_job() also (1) filters AWS
 single-GPU instances down to ones that fit the predicted VRAM/region/budget
-AND have their own eager_runtime target (7 today: g4dn.xlarge, g5.xlarge,
-g6.xlarge, g6e.xlarge, g7.2xlarge, g7e.2xlarge, gr6.4xlarge), then (2) asks
+AND have their own eager_runtime target (6 today: g4dn.xlarge, g5.xlarge,
+g6.xlarge, g6e.xlarge, g7.2xlarge, g7e.2xlarge), then (2) asks
 eager_runtime for FP16 Median/P90 on each of those candidates, in the job's
 engine_mode ("eager" default, or "compiled"), at every batch of
 recommendation.batch_grid(batch_size) (the user's batch is the largest one,

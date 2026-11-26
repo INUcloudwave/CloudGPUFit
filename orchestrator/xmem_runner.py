@@ -1,4 +1,5 @@
-"""Invokes predict_vram.py inside the xmem-cpu container and classifies the outcome.
+"""Invokes the VRAM predictor (vram_final/predict.py, the final CPU-trace + xMem
+method) inside the xmem-cpu container and classifies the outcome.
 
 Never builds a shell string from user input — the model name is user-supplied
 and subprocess here always takes an argv list (no shell=True), so it can't be
@@ -6,23 +7,28 @@ used for command injection.
 """
 
 import json
+import os
 import subprocess
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 CONTAINER_NAME = "xmem-cpu"
-SCRIPT_PATH = "/work/xMem/predict_vram.py"
+SCRIPT_PATH = "/work/xMem/vram_final/predict.py"
 WORKDIR = "/work/xMem"
 
-# CPU-only profiling time scales with model size x batch_size x seq_len, not
-# with network speed — there's no weight download in this path (load_model()
-# uses AutoConfig + from_config, never from_pretrained, so only a small
-# config.json is fetched). A 0.6B model has been observed to take ~10-15 min
-# on one dev machine, so 15 min was too tight; 30 min gives real headroom.
-TIMEOUT_SECONDS = 1800
+# The final predictor downloads the model weights once (HF cache is mounted
+# from the host, so later runs reuse them), runs ONE real invocation on the
+# CPU and replays the recorded requests per GPU. CPU time scales with model
+# size x batch x sequence length; override with CGF_VRAM_TIMEOUT_SECONDS.
+TIMEOUT_SECONDS = int(os.environ.get("CGF_VRAM_TIMEOUT_SECONDS", "1800"))
 
-# Keys predict_vram.py's argparse/--json actually accepts. Everything else on the
+# Host environment variables forwarded to the predictor process when set:
+# HF_TOKEN for gated models, CGF_VRAM_CPU_MODE (auto|fp16_real|fp32_shadow)
+# and CGF_THREADS (torch threads of the CPU run).
+FORWARDED_ENV = ("HF_TOKEN", "CGF_VRAM_CPU_MODE", "CGF_THREADS")
+
+# Keys the predictor's --json request reads. Everything else on the
 # incoming payload (type, deployment, warnings, ...) is dropped before it ever
 # reaches the subprocess.
 XMEM_KEYS = {
@@ -35,48 +41,36 @@ XMEM_KEYS = {
     "dtype",
     "mode",
     "max_new_tokens",
-    "gpu_memory_gb",
     "model_config",
     "workload_type",
     "threads",
     "gpu_name",
 }
 
-# Not a user-configurable value: this is xMem's internal "candidate GPU memory"
-# ceiling used while estimating placement, unrelated to the deployment budget.
-FIXED_GPU_MEMORY_GB = 80
-
-PHASE_PREPARING = "모델 로딩 및 준비 중…"
-PHASE_PROFILING = "CPU 프로파일링 실행 중…"
-PHASE_FINALIZING = "결과 계산 중…"
+PHASE_PREPARING = "VRAM 예측 준비 중…"
+PHASE_PREFIX = "CGF_PHASE "
 
 
 def build_xmem_args(payload: dict[str, Any]) -> dict[str, Any]:
     params = payload.get("params") or {}
     # dtype lives on the top-level payload, not in params — it must be applied
     # after the **params spread so it can't be shadowed by a stray params
-    # entry. Without it, predict_vram.py never receives --dtype and falls
-    # back to its own argparse default ("fp16"), silently re-scaling the
-    # FP32-profiled result with the wrong DTYPE_SCALE factor for any request
-    # that isn't fp16 (fp32 comes back at half its real size).
+    # entry. The predictor supports FP16 only and rejects anything else
+    # with a message instead of silently predicting FP16.
     merged = {
         "model": payload["model"],
         "batch_size": payload["batch_size"],
         **params,
         "dtype": payload["dtype"],
         # Same reasoning as dtype above: applied after **params so it can't be
-        # shadowed, and its presence lets predict_vram.py skip its own
-        # AutoConfig.from_pretrained() fetch and reuse what the web app
-        # already fetched when the user picked this model.
+        # shadowed (the predictor reads image_size from it when a vision
+        # request has no resolution).
         "model_config": payload.get("model_config_snapshot"),
-        # Decides the AutoModel class, the synthetic input shape and which
-        # xMem inference loop runs. Without it predict_vram.py treats every
-        # HF model as text and asks the Hub for a pipeline_tag to guess with.
+        # Decides the AutoModel class, the synthetic input and generate vs
+        # forward in the predictor.
         "workload_type": payload.get("type"),
     }
-    args = {k: v for k, v in merged.items() if k in XMEM_KEYS and v is not None}
-    args["gpu_memory_gb"] = FIXED_GPU_MEMORY_GB
-    return args
+    return {k: v for k, v in merged.items() if k in XMEM_KEYS and v is not None}
 
 
 def cache_key_for(xmem_args: dict[str, Any]) -> str:
@@ -87,7 +81,7 @@ def cache_key_for(xmem_args: dict[str, Any]) -> str:
 
 
 def parse_result(stdout: str) -> Optional[dict]:
-    # predict_vram.py prints json.dumps(result, indent=2) — a multi-line block.
+    # The predictor prints json.dumps(result, indent=2) — a multi-line block.
     # Find the last line that starts a top-level object (a "\n{" at column 0)
     # and parse from there instead of assuming the JSON is on the last line.
     idx = stdout.rfind("\n{")
@@ -111,18 +105,14 @@ def _tail(stdout: str, stderr: str) -> str:
 
 
 def _phase_for_line(line: str) -> Optional[str]:
-    if "INFERENCE loop" in line:
-        return PHASE_PROFILING
-    if "Estimated Result" in line:
-        return PHASE_FINALIZING
+    if line.startswith(PHASE_PREFIX):
+        return "VRAM 예측: " + line[len(PHASE_PREFIX):].strip()
     return None
 
 
 def run_xmem(xmem_args: dict[str, Any], on_progress: Optional[Callable[[str], None]] = None) -> RunOutcome:
-    """Streams the subprocess's stdout so on_progress can be told when
-    predict_vram.py moves from setup into the actual (slow) profiling loop —
-    predict_vram.py prints "Using ... INFERENCE loop." right as that starts,
-    and its final "Estimated Result" banner right before it emits the JSON."""
+    """Streams the subprocess's stdout so on_progress can relay the
+    predictor's "CGF_PHASE ..." lines (download, CPU trace, replay)."""
     report = on_progress or (lambda _msg: None)
     report(PHASE_PREPARING)
 
@@ -130,9 +120,13 @@ def run_xmem(xmem_args: dict[str, Any], on_progress: Optional[Callable[[str], No
         # The args go in over stdin, not as an argv string: model_config alone is
         # ~60 KB for a vision model (id2label/label2id carry 1000 ImageNet class
         # names), which blows past Windows' 32 KB command-line limit.
+        env_args = []
+        for name in FORWARDED_ENV:
+            if os.environ.get(name):
+                env_args += ["-e", name]
         proc = subprocess.Popen(
             [
-                "docker", "exec", "-i", "-w", WORKDIR, CONTAINER_NAME,
+                "docker", "exec", "-i", "-w", WORKDIR, *env_args, CONTAINER_NAME,
                 "python", SCRIPT_PATH,
                 "--json", "-",
             ],
@@ -147,7 +141,7 @@ def run_xmem(xmem_args: dict[str, Any], on_progress: Optional[Callable[[str], No
     except FileNotFoundError as exc:
         return RunOutcome(status="failed", error_code="internal", error_message=f"'docker'를 찾을 수 없습니다: {exc}")
 
-    # Closed immediately: predict_vram.py reads stdin to EOF before it does
+    # Closed immediately: the predictor reads stdin to EOF before it does
     # anything else, so leaving it open would hang the run.
     proc.stdin.write(json.dumps(xmem_args))
     proc.stdin.close()
@@ -193,7 +187,7 @@ def run_xmem(xmem_args: dict[str, Any], on_progress: Optional[Callable[[str], No
     parsed = parse_result(stdout)
 
     # Success/failure is judged from the JSON body, never from the exit code:
-    # predict_vram.py prints {"status": "error", ...} AND calls sys.exit(1) on
+    # the predictor prints {"status": "error", ...} AND calls sys.exit(1) on
     # its own caught errors, so returncode alone can't distinguish that from a
     # crash with no JSON at all.
     if parsed and parsed.get("status") == "ok":
@@ -203,7 +197,7 @@ def run_xmem(xmem_args: dict[str, Any], on_progress: Optional[Callable[[str], No
         return RunOutcome(
             status="failed",
             error_code="model_load_failed",
-            error_message=str(parsed.get("error", "모델을 불러오지 못했습니다.")),
+            error_message=str(parsed.get("error", "VRAM 예측에 실패했습니다.")),
         )
 
     if proc.returncode == -9 or "Killed" in stderr:

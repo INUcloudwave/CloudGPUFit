@@ -167,10 +167,23 @@ def _create_container() -> None:
         raise SetupError(f"컨테이너 생성 실패: {proc.stderr.strip()}")
 
 
+# The final VRAM predictor package (vram_final/predict.py + the cgf680 modules
+# and GPU data it uses) is copied as a whole directory.
+PREDICTOR_DIR = "vram_final"
+
+
 def _sync_predictor() -> None:
     """Atomically refresh the predictor in the bind-mounted xMem checkout."""
     for name in ("predict_vram.py", "cpu_tensor_trace.py", "inference_trace_runtime.py", "vram_policy.py", "gpu_overheads.json"):
         _sync_file(name)
+    source_root = CLOUDGPUFIT_DIR / PREDICTOR_DIR
+    if not source_root.is_dir():
+        raise SetupError(f"예측 코드를 찾을 수 없습니다: {source_root}")
+    for source in sorted(source_root.rglob("*")):
+        if source.is_file() and "__pycache__" not in source.parts:
+            rel = source.relative_to(CLOUDGPUFIT_DIR)
+            (_xmem_dir() / rel).parent.mkdir(parents=True, exist_ok=True)
+            _sync_file(rel.as_posix())
 
 
 def _sync_file(name) -> None:

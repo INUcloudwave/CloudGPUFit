@@ -40,11 +40,9 @@ export const DTYPE_FIELD: RadioFieldSpec = {
   label: "dtype",
   kind: "radio",
   default: "fp16",
-  options: [
-    { value: "fp32", label: "fp32" },
-    { value: "fp16", label: "fp16" },
-    { value: "bf16", label: "bf16" },
-  ],
+  // VRAM and response-time predictors are both FP16-only (other dtypes
+  // need their own measurements), so FP16 is the only choice offered.
+  options: [{ value: "fp16", label: "fp16" }],
 };
 
 // Generative workloads are always predicted end to end (prefill + every

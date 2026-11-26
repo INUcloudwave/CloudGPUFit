@@ -40,8 +40,8 @@ ENGINE_MODES = ("eager", "compiled")
 # for exactly these keys.
 #
 # Instances with their own target today: g4dn.xlarge, g5.xlarge, g6.xlarge,
-# g6e.xlarge, g7.2xlarge, g7e.2xlarge and gr6.4xlarge. The rest borrow a
-# same-family one (see supported_instances()).
+# g6e.xlarge, g7.2xlarge and g7e.2xlarge. The rest borrow a same-family one
+# (see supported_instances()).
 SUPPORTED_GPU_INSTANCES: dict[str, dict[str, Any]] = {
     "g4dn.xlarge": {"gpu_name": "NVIDIA T4", "gpu_count": 1, "gpu_vram_gb": 16, "vcpu": 4},
     "g4dn.2xlarge": {"gpu_name": "NVIDIA T4", "gpu_count": 1, "gpu_vram_gb": 16, "vcpu": 8},
@@ -64,12 +64,13 @@ SUPPORTED_GPU_INSTANCES: dict[str, dict[str, Any]] = {
     "g6e.8xlarge": {"gpu_name": "NVIDIA L40S", "gpu_count": 1, "gpu_vram_gb": 48, "vcpu": 32},
     "g6e.16xlarge": {"gpu_name": "NVIDIA L40S", "gpu_count": 1, "gpu_vram_gb": 48, "vcpu": 64},
     "g7.2xlarge": {"gpu_name": "NVIDIA RTX PRO 4500 Blackwell Server Edition", "gpu_count": 1, "gpu_vram_gb": 32, "vcpu": 8},
-    "g7e.2xlarge": {"gpu_name": "NVIDIA RTX PRO Server 6000", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 8},
-    "g7e.4xlarge": {"gpu_name": "NVIDIA RTX PRO Server 6000", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 16},
-    "g7e.8xlarge": {"gpu_name": "NVIDIA RTX PRO Server 6000", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 32},
-    "gr6.4xlarge": {"gpu_name": "NVIDIA L4", "gpu_count": 1, "gpu_vram_gb": 24, "vcpu": 16},
-    "gr6.8xlarge": {"gpu_name": "NVIDIA L4", "gpu_count": 1, "gpu_vram_gb": 24, "vcpu": 32},
+    "g7e.2xlarge": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 8},
+    "g7e.4xlarge": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 16},
+    "g7e.8xlarge": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "gpu_count": 1, "gpu_vram_gb": 96, "vcpu": 32},
 }
+# gr6 (L4, same GPU as g6) is no longer offered (team decision 2026-11: the
+# supported set is g4dn, g5, g6, g6e, g7, g7e). Its eager_runtime target stays
+# on disk but is never listed, so it is never a candidate.
 
 # Safety check: the GPU a target was calibrated on (its manifest's gpu_name)
 # must be the family's GPU, so an instance can never be answered with another
@@ -182,6 +183,28 @@ def recommendable_instance_types(runtime_root: Path = RUNTIME_ROOT) -> list[str]
     return sorted(names)
 
 
+_GPU_NAME_ALIASES = {"Tesla T4": "NVIDIA T4", "NVIDIA T4": "Tesla T4"}
+
+
+def _memory_requirement(
+    instance_type: str,
+    spec: Mapping[str, Any],
+    gpu_requirements: Mapping[str, Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """The VRAM prediction for this instance's GPU: by GPU name first (T4 has
+    two spellings), then by AWS family (vram_final/predict.py tags every GPU
+    row with aws_family, e.g. "g6e")."""
+    name = spec["gpu_name"]
+    for key in (name, _GPU_NAME_ALIASES.get(name)):
+        if key and key in gpu_requirements:
+            return gpu_requirements[key]
+    family = spec.get("gpu_family") or _family(instance_type)
+    for row in gpu_requirements.values():
+        if isinstance(row, Mapping) and row.get("aws_family") == family:
+            return row
+    return None
+
+
 @dataclass(frozen=True)
 class _CatalogEntry:
     instance_type: str
@@ -234,10 +257,10 @@ def filter_instances(
         memory_requirement = None
         requirement_gb = required_vram_gb
         if gpu_requirements is not None:
-            gpu_name = "NVIDIA T4" if spec["gpu_name"] == "Tesla T4" else spec["gpu_name"]
-            memory_requirement = gpu_requirements.get(gpu_name)
-            # An uncalibrated GPU must not silently get zero overhead. In
-            # particular, T4 BF16 is not a valid candidate despite its tensor size.
+            memory_requirement = _memory_requirement(instance_type, spec, gpu_requirements)
+            # An uncalibrated GPU must not silently get zero overhead, and a
+            # GPU on which the allocator simulation runs out of memory
+            # (status "gpu_oom") is not a candidate.
             if not memory_requirement or memory_requirement.get("status") != "ok":
                 continue
             requirement_gb = memory_requirement["required_vram_bytes"] / 1024**3

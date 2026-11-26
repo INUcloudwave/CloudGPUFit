@@ -1,3 +1,14 @@
+# CloudGPUFit — 클라우드 GPU 비용-성능 추천 시뮬레이터
+
+> **`integration/vram-latency-latest` 브랜치 (2026-11-26)**: `recommendation-single-type`에
+> 최종 VRAM 예측기와 최종 응답시간 보정을 합친 통합본.
+> - VRAM: [`vram_final/`](vram_final/README_KO.md) — CPU 요청 기록 + xMem 재생 + GPU 세대별 cuDNN 표 + GPU별 outside. GPU 6종(g4dn·g5·g6·g6e·g7·g7e) 각각의 VRAM·OOM 여부
+> - 응답시간: 팀 최종 검증과 같은 Decode 기준점 + Decoder-only Decode Ridge 보정(g4dn·g5·g6·g6e)
+> - 추천 대상: g4dn, g5, g6, g6e, g7, g7e (gr6 제외)
+> - AWS에서 띄워 노트북 브라우저로 시연: [`docs/AWS_DEMO_KO.md`](docs/AWS_DEMO_KO.md)
+>
+> 아래는 이전 VRAM 도구(`predict_vram.py`) 설명이다. 앱은 더 이상 이 스크립트를 부르지 않는다.
+
 # xMem 기반 GPU VRAM 사전 예측 도구
 
 CPU만으로 추론 워크로드의 텐서 메모리와 해석적으로 계산한 KV cache를 추정합니다.

@@ -24,13 +24,16 @@ from typing import Any
 # Bump by hand whenever predict_vram.py's output shape/semantics change in a
 # way that should invalidate previously cached jobs.
 # "2": remove the fixed 2 GiB margin; invalidate old result semantics.
-VRAM_PREDICTOR_VERSION = "4-native-inference-single-request-outside-bd902817a45c2b20"
+# "5": final method (vram_final/predict.py: CPU request trace + xMem replay,
+# per-GPU cuDNN tables and outside constants).
+VRAM_PREDICTOR_VERSION = "5-cpu-trace-xmem-final-20261126"
 
 
 def vram_code_fingerprint():
     root=Path(__file__).resolve().parents[1]
-    return {name:hashlib.sha256((root/name).read_bytes()).hexdigest()
-            for name in ["predict_vram.py","cpu_tensor_trace.py","inference_trace_runtime.py","vram_policy.py","gpu_overheads.json"]}
+    files=sorted(p for p in (root/"vram_final").rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    files.append(root/"inference_trace_runtime.py")
+    return {p.relative_to(root).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
 # Bump by hand whenever runtime_adapter.py / instance_filter.py's own logic
 # changes in a way that should invalidate previously cached jobs. This is

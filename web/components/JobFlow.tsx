@@ -1,11 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { JobResponse, PredictPayload, SloInput } from "@/lib/types";
+import type { GpuMemoryRequirement, JobResponse, PredictPayload, SloInput, XMemResult } from "@/lib/types";
 import { errorMessageFor } from "@/lib/jobErrors";
-// VRAM 예측 상세 내역을 다시 보여줄 때 함께 주석 해제.
-// import { BREAKDOWN_LABELS } from "@/lib/jobErrors";
-// import { formatBytesToGb } from "@/lib/format";
 import { WORKLOAD_SCHEMAS } from "@/lib/workloadSchema";
 import RecommendationView from "@/components/RecommendationView";
 import { describeLatency, describeWorkload } from "@/lib/sloPresets";
@@ -15,6 +12,58 @@ const POLL_INTERVAL_MS = 2000;
 interface Props {
   jobId: string;
   onReset: () => void;
+}
+
+const FAMILY_ORDER = ["g4dn", "g5", "g6", "g6e", "g7", "g7e"];
+
+function mib(bytes: number | null | undefined): string {
+  if (bytes == null) return "-";
+  return `${Math.round(bytes / 1024 ** 2).toLocaleString()} MiB`;
+}
+
+/** Per-GPU VRAM from vram_final/predict.py: reserved (allocator replay) +
+ * outside (GPU-type constant). gpu_oom = does not fit that GPU. */
+function GpuVramTable({ vram }: { vram: XMemResult }) {
+  const rows = Object.values(vram.gpu_requirements || {})
+    .filter((r): r is GpuMemoryRequirement => Boolean(r && r.aws_family))
+    .sort((a, b) => FAMILY_ORDER.indexOf(a.aws_family!) - FAMILY_ORDER.indexOf(b.aws_family!));
+  if (rows.length === 0) return null;
+  return (
+    <div className="rounded-lg border border-neutral-200 p-4 text-sm dark:border-neutral-700">
+      <p className="mb-2 font-medium text-neutral-800 dark:text-neutral-200">GPU별 예측 VRAM</p>
+      <table className="w-full text-left">
+        <thead className="text-xs text-neutral-500">
+          <tr>
+            <th className="py-1 font-normal">인스턴스</th>
+            <th className="py-1 font-normal">GPU</th>
+            <th className="py-1 text-right font-normal">PyTorch 할당자</th>
+            <th className="py-1 text-right font-normal">할당자 밖</th>
+            <th className="py-1 text-right font-normal">예측 VRAM</th>
+          </tr>
+        </thead>
+        <tbody className="font-mono text-xs">
+          {rows.map((r) => (
+            <tr key={r.gpu} className="border-t border-neutral-100 dark:border-neutral-800">
+              <td className="py-1.5">{r.aws_family}</td>
+              <td className="py-1.5 font-sans">{r.gpu.replace("NVIDIA ", "").replace(" Blackwell Server Edition", "")}</td>
+              <td className="py-1.5 text-right">{r.status === "ok" ? mib(r.reserved_bytes) : "-"}</td>
+              <td className="py-1.5 text-right">{mib(r.outside_estimate_bytes)}</td>
+              <td className="py-1.5 text-right font-semibold">
+                {r.status === "ok" ? (
+                  mib(r.required_vram_bytes)
+                ) : (
+                  <span className="font-sans text-red-600 dark:text-red-400">메모리 부족</span>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="mt-2 text-xs text-neutral-500">
+        CPU에서 모델을 1회 실행해 메모리 요청을 기록하고, GPU별 PyTorch 할당자 동작을 시뮬레이션한 값입니다 (FP16, 단일 요청).
+      </p>
+    </div>
+  );
 }
 
 function ConditionsSummary({ payload, slo }: { payload: PredictPayload; slo: SloInput | null }) {
@@ -233,28 +282,11 @@ export default function JobFlow({ jobId, onReset }: Props) {
       )}
 
       <div className="rounded-xl bg-neutral-900 p-6 text-center dark:bg-white">
-        <p className="text-xs text-neutral-400 dark:text-neutral-600">required_vram_gb</p>
+        <p className="text-xs text-neutral-400 dark:text-neutral-600">예측 VRAM (지원 GPU 중 최대)</p>
         <p className="text-4xl font-bold text-white dark:text-neutral-900">{vram.required_vram_gb} GB</p>
       </div>
 
-      {/* VRAM 예측 상세 내역: 항목별 예측이 아직 정확하지 않아 화면에서는 숨겨 둠.
-          항목별 예측이 정확해지면 이 주석을 풀어 다시 보여줄 것.
-      <details className="rounded-lg border border-neutral-200 p-3 dark:border-neutral-700">
-        <summary className="cursor-pointer text-sm font-medium text-neutral-700 dark:text-neutral-300">
-          VRAM 예측 상세 내역
-        </summary>
-        <dl className="mt-3 space-y-1.5 text-sm">
-          {Object.entries(vram.breakdown_bytes).map(([key, value]) => (
-            <div key={key} className="flex justify-between gap-4">
-              <dt className="text-neutral-500">{BREAKDOWN_LABELS[key] ?? key}</dt>
-              <dd className="font-mono text-neutral-800 dark:text-neutral-200">
-                {value === null ? "해당 없음" : formatBytesToGb(value)}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      </details>
-      */}
+      <GpuVramTable vram={vram} />
 
       {candidates.length > 0 ? (
         <>

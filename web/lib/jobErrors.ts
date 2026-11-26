@@ -10,9 +10,9 @@ export function errorMessageFor(error: JobError): string {
       // instead of a second, possibly stale, hardcoded copy of the same info.
       return error.message || "CPU 프로파일링이 제한 시간을 초과했습니다.";
     case "model_load_failed":
-      return `모델을 불러오지 못했습니다: ${error.message}`;
+      return `VRAM 예측에 실패했습니다: ${error.message}`;
     case "unsupported_type":
-      return "현재 Decoder-only LLM 유형만 예측을 지원합니다.";
+      return "지원하지 않는 모델 유형입니다 (지원: 이미지 분류, Decoder-only LLM, 텍스트 인코더-디코더).";
     case "internal":
     default:
       return "예측 중 오류가 발생했습니다.";

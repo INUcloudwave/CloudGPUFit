@@ -1,6 +1,6 @@
 # CloudGPUFit Orchestrator
 
-`predict_vram.py` 실행을 큐잉·캐싱하는 FastAPI 서버. `web/`(Next.js)가 이 서버로
+VRAM 예측기(`vram_final/predict.py`) 실행을 큐잉하고 응답시간 예측까지 잇는 FastAPI 서버. `web/`(Next.js)가 이 서버로
 요청을 중계한다 — 브라우저는 이 서버에 직접 접근하지 않는다.
 
 ## 전제 조건
@@ -45,19 +45,21 @@ uvicorn main:app --port 8000
 
 한 job(`main.py:process_job`)이 순서대로 하는 일:
 
-1. **VRAM 예측** — `xmem_runner.run_xmem()`이 `predict_vram.py`를 `xmem-cpu`
-   컨테이너 안에서 실행해 `required_vram_gb`를 얻는다.
+1. **VRAM 예측** — `xmem_runner.run_xmem()`이 최종 VRAM 예측기
+   `vram_final/predict.py`를 `xmem-cpu` 컨테이너 안에서 실행해 **GPU 6종(g4dn·g5·g6·g6e·g7·g7e)
+   각각의 VRAM과 OOM 여부**(`gpu_requirements`)를 얻는다. 방법과 검증은
+   [`vram_final/README_KO.md`](../vram_final/README_KO.md).
 2. **인스턴스 후보 필터링** — `instance_catalog.load_instance_catalog()`가
    `aws_pricing.py`로 해당 리전의 AWS 가격을 실시간 조회(Bulk Price List API,
    자격증명 불필요, 디스크에 리전별 TTL 캐시)한 뒤, `instance_filter.py`가 VRAM·
    리전·예산 조건과 **eager_runtime에 자기 target이 있는 인스턴스** 조건으로 후보를
-   추린다. 현재 7개: g4dn.xlarge, g5.xlarge, g6.xlarge, g6e.xlarge, g7.2xlarge,
-   g7e.2xlarge, gr6.4xlarge. 측정하지 않은 크기(2xlarge~16xlarge 등)는 다른
+   추린다. 현재 6개: g4dn.xlarge, g5.xlarge, g6.xlarge, g6e.xlarge, g7.2xlarge,
+   g7e.2xlarge (gr6는 제외하기로 결정). VRAM 조건은 GPU마다 그 GPU의 예측값으로 본다. 측정하지 않은 크기(2xlarge~16xlarge 등)는 다른
    인스턴스 결과를 빌리거나 vCPU 배율로 추정해 보여주지 않는다 — 이들은
-   `SUPPORTED_GPU_INSTANCES`(26개: 기존 목록에서 g5g 제외, g7.2xlarge 추가)에 남아 있고, 자기
+   `SUPPORTED_GPU_INSTANCES`(24개: 기존 목록에서 g5g·gr6 제외, g7.2xlarge 추가)에 남아 있고, 자기
    target(`eager_runtime/targets/<instance>/`, 실측 또는 `size_profiles/` +
    `build_size_target.py`로 생성)이 추가되는 순간 코드 수정 없이 후보가 된다.
-   가격은 `aws_pricing.py`가 이 26개에 대해 조회한다. 목록에 인스턴스를 새로 넣었다면
+   가격은 `aws_pricing.py`가 이 24개에 대해 조회한다. 목록에 인스턴스를 새로 넣었다면
    `.aws_pricing_cache/`를 지워야 TTL(24시간)을 기다리지 않고 바로 반영된다.
 3. **Runtime(지연시간/처리량) 예측** — `runtime_adapter.py`가 후보들에 대해
    `eager_runtime.predict_runtime_targets()`를 job의 `engine_mode`(`"eager"` 기본,
@@ -67,6 +69,9 @@ uvicorn main:app --port 8000
    `eager_runtime/`의 구조·CLI는
    [`eager_runtime/README_TARGETS.md`](eager_runtime/README_TARGETS.md) 참고.
    `eager_runtime`은 transformers==4.45.1 환경에서 보정됐다(버전이 다르면 예측값이 달라짐).
+   Generate는 팀 최종 검증과 같은 Decode 캐시 기준점(첫·끝 길이 + 그 사이 2의 거듭제곱,
+   인코더-디코더는 1·8·32·64 추가)을 쓰고, Decoder-only Eager에는 최종 Decode Ridge 보정
+   (`eager_runtime/generate/decode_ridge.py`, g4dn·g5·g6·g6e 프로파일)을 적용한다.
 
 이 결과(`vram`/`candidates`/`runtime`)를 그대로 `GET /jobs/{id}`가 반환한다. SLO
 충족 판정과 중요도 기반 순위 매기기는 이 서버가 아니라 `web/lib/slo.ts`·

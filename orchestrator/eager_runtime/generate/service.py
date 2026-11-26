@@ -32,6 +32,7 @@ from typing import Any, Callable, Iterable
 import torch
 import transformers
 
+from . import decode_ridge
 from . import export_graph as eg
 from . import routing
 
@@ -158,6 +159,31 @@ def select_anchors(cache_range: tuple[int, int] | None) -> list[int]:
     low = bisect.bisect_right(CANONICAL_ANCHORS, first) - 1
     high = bisect.bisect_left(CANONICAL_ANCHORS, last)
     return list(CANONICAL_ANCHORS[low:high + 1])
+
+
+SEQ2SEQ_SMALL_ANCHORS = (1, 8, 32, 64)
+
+
+def validation_anchors(workload: str, cache_range: tuple[int, int] | None) -> list[int]:
+    """Decode cache anchors of the team's final validation harness (470-condition runs, 2026-11-14..17):
+    decoder-only: the first and last Decode cache lengths and every power of two in between;
+    encoder-decoder: 1, 8, 32, 64, the powers of two from 128 below the last length, and the last length.
+    Never beyond the request's own last cache length, so a model with a short position limit (GPT-2: 1024)
+    is never exported at a cache length it cannot hold (the canonical 2048 anchor did)."""
+    if cache_range is None:
+        return []
+    first, last = cache_range
+    anchors = {first, last}
+    if workload == eg.SEQ2SEQ_WORKLOAD:
+        anchors |= {a for a in SEQ2SEQ_SMALL_ANCHORS if first <= a < last}
+        p = 128
+    else:
+        p = 1
+    while p < last:
+        if p > first:
+            anchors.add(p)
+        p *= 2
+    return sorted(anchors)
 
 
 # --------------------------------------------------------------------------
@@ -441,6 +467,16 @@ def predict_target(runtime_root, target, engine, graphs: ExtractedRequest, input
         if mode == "median":
             prefill_detail, decode_detail = prefill, decode
     median = phases["median"]
+    ridge = None
+    if engine == "eager" and extracted.workload_type == eg.CAUSAL_WORKLOAD and inputs["max_new_tokens"] > 1:
+        ridge = _decode_ridge(runtime_root, target, graphs, inputs, median)
+        if ridge is not None:
+            delta = ridge["corrected_decode_ms"] - median["decode_ms"]
+            median = {**median, "decode_ms": ridge["corrected_decode_ms"],
+                      "kernel_and_host_generate_ms": median["kernel_and_host_generate_ms"] + delta,
+                      "predicted_request_inference_ms": median["predicted_request_inference_ms"] + delta}
+            phases["p90"] = {**phases["p90"], "predicted_request_inference_ms":
+                             phases["p90"]["predicted_request_inference_ms"] + delta}
     p90_calc = phases["p90"]["predicted_request_inference_ms"]
     median_ms = median["predicted_request_inference_ms"]
     status, signature = _validation_status(extracted)
@@ -467,6 +503,7 @@ def predict_target(runtime_root, target, engine, graphs: ExtractedRequest, input
         "max_new_tokens": inputs["max_new_tokens"],
         "predicted_median_ms": median_ms,
         "raw_predicted_median_ms": median_ms,
+        "decode_correction": ridge,
         "predicted_p90_ms": max(p90_calc, median_ms),
         "p90_status": P90_STATUS,
         # existing formula of predict_eager_runtime / predict_compiled_runtime,
@@ -503,6 +540,46 @@ def predict_target(runtime_root, target, engine, graphs: ExtractedRequest, input
         "compiled_compatibility_adaptations": list(extracted.adaptations),
         "runtime_versions": runtime_versions(),
         "warnings": warnings,
+    }
+
+
+def _decode_ridge(runtime_root, target, graphs: ExtractedRequest, inputs: dict, median: dict) -> dict | None:
+    """Decode Ridge (decode_ridge.py): corrected Decode time of a decoder-only Eager request, or None when the
+    target has no Decode profile. Anchor graphs come from the same cache as the canonical ones."""
+    corrector = decode_ridge.corrector_for(str(runtime_root), target)
+    if corrector is None:
+        return None
+    extracted = graphs.extracted
+    batch, seq_len, new = inputs["batch_size"], inputs["seq_len"], inputs["max_new_tokens"]
+    anchors = decode_ridge.ridge_anchors(seq_len, new)
+    corrected, ratios = [], []
+    for anchor in anchors:
+        phase = graphs.decode.get(anchor)
+        if phase is None:
+            key = _graph_key(graphs.fingerprint, extracted.workload_type, batch, seq_len, "decode", anchor)
+            phase = _GRAPH_CACHE.lookup(key)
+            if phase is None:
+                with eg.EXPORT_LOCK:
+                    phase = _GRAPH_CACHE.lookup(key) or eg.extract_decode(extracted, anchor)
+                    _GRAPH_CACHE.put(key, phase)
+        result = _predict_phase(runtime_root, target, "eager", graphs, phase, "median")
+        features = decode_ridge.correction_features(
+            extracted.config, batch, anchor, float(result["kernel_sum_ms"]),
+            result["kernel_ms_by_family"], int(result["log_rows"]),
+        )
+        ratio = corrector.ratio(features)
+        ratios.append(ratio)
+        corrected.append((anchor, float(result["scheduled_ms"]) * ratio))
+    decode_ms = float(sum(_interpolate(position, corrected) for position in range(seq_len, seq_len + new - 1)))
+    return {
+        "method": decode_ridge.METHOD,
+        "applied": True,
+        "training_models": sorted(decode_ridge.TRAINING_MODELS),
+        "training_rows": corrector.n_rows,
+        "anchors": anchors,
+        "mean_correction_ratio": float(sum(ratios) / len(ratios)),
+        "baseline_decode_ms": float(median["decode_ms"]),
+        "corrected_decode_ms": decode_ms,
     }
 
 
@@ -557,7 +634,7 @@ def predict_generate_targets(
     inputs = resolve_generate_inputs(request)
     workload = request["type"]
     snapshot = request.get("model_config") or {}
-    anchors = select_anchors(decode_cache_range(workload, inputs["seq_len"], inputs["max_new_tokens"]))
+    anchors = validation_anchors(workload, decode_cache_range(workload, inputs["seq_len"], inputs["max_new_tokens"]))
     targets = list(dict.fromkeys(targets))
 
     graphs = None

@@ -594,7 +594,16 @@ def _eager_result(router, gm, groups, unsupported, log_df, config, batch, *, pha
             str(key): int(value)
             for key, value in log_df.groupby("Layer_Type").size().items()
         },
+        # inputs of the Decode Ridge correction (decode_ridge.correction_features)
+        "kernel_ms_by_family": _kernel_breakdown(log_df),
+        "log_rows": int(len(log_df)),
     }
+
+
+def _kernel_breakdown(log_df: Any) -> dict[str, float]:
+    from .decode_ridge import kernel_breakdown
+
+    return kernel_breakdown(log_df)
 
 
 def predict_eager(

@@ -68,6 +68,9 @@ class DeploymentRegressionTests(unittest.TestCase):
             (repo / "predict_vram.py").write_bytes(b"new-predictor")
             for name in ["cpu_tensor_trace.py", "inference_trace_runtime.py", "vram_policy.py", "gpu_overheads.json"]:
                 (repo / name).write_bytes(b"new-helper")
+            (repo / "vram_final" / "cgf680").mkdir(parents=True)
+            (repo / "vram_final" / "predict.py").write_bytes(b"new-final-predictor")
+            (repo / "vram_final" / "cgf680" / "replay3.py").write_bytes(b"new-module")
             target = work / "xMem" / "predict_vram.py"
             target.write_bytes(b"old-predictor")
             preserved = work / "xMem" / "keep-result.json"
@@ -79,6 +82,8 @@ class DeploymentRegressionTests(unittest.TestCase):
                  patch.object(setup, "_finish_xmem_setup") as reinstall:
                 self.assertEqual(setup.ensure_ready(), {"status": "already_running"})
                 self.assertEqual(target.read_bytes(), b"new-predictor")
+                self.assertEqual((work / "xMem" / "vram_final" / "predict.py").read_bytes(), b"new-final-predictor")
+                self.assertEqual((work / "xMem" / "vram_final" / "cgf680" / "replay3.py").read_bytes(), b"new-module")
                 self.assertEqual(preserved.read_bytes(), b"existing-result")
                 reinstall.assert_not_called()
                 self.assertEqual(list(target.parent.glob(".predict-vram-*")), [])
@@ -93,6 +98,9 @@ class DeploymentRegressionTests(unittest.TestCase):
             for name in ["cpu_tensor_trace.py", "inference_trace_runtime.py", "vram_policy.py", "gpu_overheads.json"]:
                 (repo / name).write_bytes(b"same-helper")
                 (work / "xMem" / name).write_bytes(b"same-helper")
+            for root in (repo, work / "xMem"):
+                (root / "vram_final").mkdir()
+                (root / "vram_final" / "predict.py").write_bytes(b"same-final")
             target = work / "xMem" / "predict_vram.py"
             target.write_bytes(b"same-predictor")
             with patch.object(setup, "CLOUDGPUFIT_DIR", repo), \
