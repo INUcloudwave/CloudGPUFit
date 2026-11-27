@@ -60,7 +60,13 @@ def vram_code_fingerprint():
 # "5": Generate Request E2E (Prefill + cache-aware Decode; mode default
 # generate for decoder_llm/text_encdec), Generate artifacts + code +
 # torch/transformers versions fingerprinted.
-RUNTIME_PIPELINE_VERSION = "5"
+# "6": Generate Prefill fallback marked prediction_complete=false and kept
+# out of recommendation, validated-range metadata, Decode Ridge profiles
+# fingerprinted (g7/g7e added), audio_encoder out of the API scope, padding
+# routed as memory traffic and batch_norm as a reduction in the Generate
+# export router, and forward models the HF FX tracer refuses (MobileNetV2)
+# traced through torch.export(strict=False) (export_fx_fallback.py).
+RUNTIME_PIPELINE_VERSION = "6"
 
 
 def eager_runtime_manifest_fingerprint(eager_runtime_root: Path) -> str:
@@ -86,6 +92,9 @@ def eager_runtime_manifest_fingerprint(eager_runtime_root: Path) -> str:
         # Generate artifacts (generate_specialist_profile.json and the
         # Generate host model), each pinned by sha256 in this manifest.
         "*/generate_manifest.json",
+        # Decode Ridge training profile (decoder-only Eager Generate): adding
+        # or replacing it changes Generate predictions.
+        "*/decode_ridge/decode_profile_rows.jsonl",
     )
     fingerprints = []
     for pattern in manifest_globs:

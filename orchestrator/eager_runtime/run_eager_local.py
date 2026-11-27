@@ -63,7 +63,21 @@ def trace_model_compat(
     model_name: str,
 ):
     if model_name != "Wav2Vec2":
-        return parser.trace_model(model, dummy_input=dummy_input, is_hf=is_hf)
+        try:
+            return parser.trace_model(model, dummy_input=dummy_input, is_hf=is_hf)
+        except Exception as exc:  # noqa: BLE001 - HF tracer does not support this architecture
+            tensors = list(dummy_input.values()) if isinstance(dummy_input, dict) else [dummy_input]
+            if len(tensors) != 1 or not isinstance(tensors[0], torch.Tensor):
+                raise
+            # e.g. MobileNetV2ForImageClassification: not on the HF tracer's
+            # list. Same graph via torch.export(strict=False) on meta inputs,
+            # rewritten to the module graph the parser reads.
+            from export_fx_fallback import TRACE_METHOD, export_module_graph
+
+            print(f"  HF FX trace failed ({type(exc).__name__}); using {TRACE_METHOD}")
+            gm = export_module_graph(model, dummy_input)  # dict -> keyword input
+            gm.cgf_trace_method = TRACE_METHOD
+            return gm
 
     from transformers.utils.fx import HFProxy
 

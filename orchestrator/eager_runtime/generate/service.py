@@ -71,6 +71,15 @@ DECODER_SEQ_LEN_WARNING = (
     "from one start token and runs max_new_tokens steps."
 )
 PENDING_TARGET_STATUS = "validation_pending_forward_graph"
+# Request E2E = H2D + scheduled Prefill/Decode + D2H + final_sync, with the
+# wait for GPU completion counted exactly once: the scheduled Prefill/Decode
+# times run to the end of the GPU timeline (per-node CPU/GPU overlap), d2h_ms
+# is the output transfer only (t_d2h_base + bytes / bandwidth, no wait) and
+# final_sync_ms is the measured cost of the synchronize call itself
+# (hardware_profile t_sync, a few microseconds), matching the measured scope
+# "cpu_input_ready_h2d_forward_or_generate_d2h_final_sync".
+REQUEST_E2E_TERMS = ("h2d_ms", "prefill_ms", "decode_ms", "d2h_ms", "final_sync_ms")
+COMPLETION_WAIT = "counted_once_in_scheduled_prefill_decode"
 # metadata: graphs are extracted with config._attn_implementation = "eager"
 # (export_graph.build_config), and `validated` means "same architecture
 # signature as an E2E-measured reference", not a per-model measurement.
@@ -491,6 +500,7 @@ def predict_target(runtime_root, target, engine, graphs: ExtractedRequest, input
         "engine_mode": engine,
         "mode": "generate",
         "prediction_scope": "generate_request_e2e",
+        "prediction_complete": True,
         "generation_coverage": "prefill_and_decode",
         "decode_included": True,
         "max_new_tokens_applied": True,
@@ -517,6 +527,8 @@ def predict_target(runtime_root, target, engine, graphs: ExtractedRequest, input
             "h2d_ms": median["h2d_ms"],
             "d2h_ms": median["d2h_ms"],
             "final_sync_ms": median["final_sync_ms"],
+            "request_e2e_terms": REQUEST_E2E_TERMS,
+            "completion_wait": COMPLETION_WAIT,
             "decode_steps": median["decode_steps"],
             "first_decode_cache_length": median["first_decode_cache_length"],
             "last_decode_cache_length": median["last_decode_cache_length"],
@@ -604,6 +616,10 @@ def fallback_result(prefill_result: dict, *, target: str, reason: dict, warning:
             "target_instance": target,
             "mode": "generate",
             "prediction_scope": "generate_prefill_fallback",
+            # diagnostic only: not a Generate Request E2E prediction, so the
+            # service never uses it for recommendation / cost / throughput / SLO
+            "prediction_complete": False,
+            "prediction_incomplete_reason": reason,
             "generation_coverage": "prefill_only",
             "decode_included": False,
             "max_new_tokens_applied": False,

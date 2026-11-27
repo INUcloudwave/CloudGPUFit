@@ -2,8 +2,8 @@
 """DEV TOOL: API smoke test through the real FastAPI app (main.py).
 
 POST /jobs -> worker -> process_job -> instance_filter -> runtime_adapter ->
-eager_runtime, then GET /jobs/{id}, for Eager and Compiled and four workload
-types. Only the parts that need Docker or the network are replaced:
+eager_runtime, then GET /jobs/{id}, for Eager and Compiled and the three
+public workload types (audio_encoder is checked to be rejected). Only the parts that need Docker or the network are replaced:
 
   * run_xmem            -> a fixed VRAM result (TEST value, not a prediction)
   * load_instance_catalog -> every recommendable instance plus g6.2xlarge,
@@ -13,7 +13,7 @@ types. Only the parts that need Docker or the network are replaced:
 
 Run from orchestrator/ (needs fastapi, httpx, and requirements-runtime.txt):
 
-    python dev/api_smoke.py            # 4 workloads x 2 modes (~5 min)
+    python dev/api_smoke.py            # 3 workloads x 2 modes (~5 min)
     python dev/api_smoke.py --quick    # decoder_llm only
 """
 from __future__ import annotations
@@ -75,8 +75,6 @@ def jobs() -> dict[str, dict]:
     return {
         "decoder_llm": {**base, "model": "facebook/opt-125m", "type": "decoder_llm",
                         "model_config_snapshot": cfg("opt"), "params": {"seq_len": 128, "mode": "prefill"}},
-        "audio_encoder": {**base, "model": "facebook/wav2vec2-base", "type": "audio_encoder",
-                          "model_config_snapshot": cfg("wav2vec2"), "params": {"audio_samples": 32000}},
         "vision_cls": {**base, "model": "microsoft/resnet-18", "type": "vision_cls",
                        "model_config_snapshot": resnet, "params": {"resolution": 224}},
         "text_encdec": {**base, "model": "t5-small", "type": "text_encdec", "model_config_snapshot": cfg("t5"),
@@ -118,8 +116,12 @@ def main_() -> None:
                 cands = sorted(c["instance_type"] for c in result.get("candidates", []))
                 check(cands == sorted(recommendable), "candidates = instances with their own target", str(cands))
                 check("g7.2xlarge" in cands, "g7.2xlarge recommended")
-                check(not set(cands) & set(NOT_MEASURED), "unmeasured sizes not recommended")
                 runtime = result.get("runtime") or {}
+                # sizes without their own target are offered as same-GPU latency
+                # proxies of a measured target (instance_filter, scale 1.0)
+                proxies = {p["target_instance"]: p.get("latency_proxy_of") for p in runtime.get("predictions", [])
+                           if p["target_instance"] in NOT_MEASURED}
+                check(all(proxies.values()), "unmeasured sizes only as same-GPU latency proxies", str(proxies))
                 preds = [p for p in runtime.get("predictions", []) if p.get("status") == "ok"]
                 check(runtime.get("status") == "ok" and len(preds) == len(cands), "all runtime predictions ok",
                       f"{runtime.get('status')} {runtime.get('error_message')}")
@@ -138,12 +140,18 @@ def main_() -> None:
               "audio_encdec rejected (400 unsupported_type)", bad.text[:200])
         bad = client.post("/jobs", json={**all_jobs["decoder_llm"], "engine_mode": "tensorrt"})
         check(bad.status_code == 400, "unknown engine_mode rejected (400)", bad.text[:200])
+        audio = {**all_jobs["decoder_llm"], "model": "facebook/wav2vec2-base", "type": "audio_encoder",
+                 "params": {"audio_samples": 32000}}
+        bad = client.post("/jobs", json=audio)
+        check(bad.status_code == 400 and bad.json().get("error_code") == "unsupported_type",
+              "audio_encoder outside the public scope (400 unsupported_type)", bad.text[:200])
 
         print("\n[VRAM 40 GB]")
         VRAM_GB["value"] = 40.0
         job = wait(client, client.post("/jobs", json=all_jobs["decoder_llm"]).json()["job_id"])
         cands = sorted(c["instance_type"] for c in (job.get("result") or {}).get("candidates", []))
-        check(cands == ["g6e.xlarge", "g7e.2xlarge"], "only g6e (48 GB) and g7e (96 GB) fit", str(cands))
+        check(bool(cands) and {c.split(".")[0] for c in cands} == {"g6e", "g7e"},
+              "only g6e (48 GB) and g7e (96 GB) fit", str(cands))
 
     print(f"\n{'ALL CHECKS PASSED' if not failures else f'{len(failures)} CHECK(S) FAILED'}")
     for failure in failures:

@@ -41,7 +41,7 @@ import setup_manager
 from cache_key import pipeline_cache_key_for
 from instance_catalog import catalog_version, load_instance_catalog
 from instance_filter import filter_instances
-from runtime_adapter import predict_candidate_curves
+from runtime_adapter import predict_candidate_curves, prediction_is_complete
 from workload_params import validate_params
 from xmem_runner import build_xmem_args, run_xmem
 
@@ -53,10 +53,12 @@ app = FastAPI(title="CloudGPUFit Orchestrator")
 job_queue: "asyncio.Queue[str]" = asyncio.Queue()
 setup_lock = asyncio.Lock()
 
-# Workload types the Runtime side predicts. audio_encoder (Wav2Vec2/HuBERT
-# encoder-only) is supported by eager_runtime; its VRAM-side support
-# (predict_vram.py) and web form are owned by the VRAM/web side.
-SUPPORTED_TYPES = {"decoder_llm", "vision_cls", "text_encdec", "audio_encoder"}
+# Public support scope (final validation): image classification,
+# decoder-only and encoder-decoder. audio_encoder (Wav2Vec2/HuBERT
+# encoder-only) is still implemented in eager_runtime / runtime_adapter (dev
+# tools), but it was not part of the final validation, so the API does not
+# accept it and it is never recommended.
+SUPPORTED_TYPES = {"decoder_llm", "vision_cls", "text_encdec"}
 CONTAINER_NAME = "xmem-cpu"
 EAGER_RUNTIME_ROOT = Path(__file__).parent / "eager_runtime"
 
@@ -278,6 +280,12 @@ def _curves_for(result: dict[str, Any], payload: dict[str, Any]) -> dict[str, li
     curves: dict[str, list[dict[str, Any]]] = {}
     for p in (result.get("runtime") or {}).get("predictions") or []:
         point = {"batch": batch, "status": p.get("status")}
+        if p.get("status") == "ok" and not prediction_is_complete(p):
+            # Generate Prefill fallback: diagnostic only, never recommended
+            point.update(status="incomplete", prediction_complete=False,
+                         error="Generate graph extraction/routing failed (Prefill-only fallback, not used)")
+            curves.setdefault(str(p.get("target_instance")), []).append(point)
+            continue
         for key in ("predicted_median_ms", "predicted_p90_ms", "predicted_throughput_rps", "latency_proxy_of", "error"):
             if p.get(key) is not None:
                 point[key] = p[key]

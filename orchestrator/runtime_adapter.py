@@ -10,8 +10,9 @@ Rules:
     reported in `not_installed_targets`.
   * `engine_mode` ("eager" default, or "compiled") is passed to eager_runtime
     as its own argument, never smuggled inside the request dict.
-  * audio_encoder (Wav2Vec2/HuBERT-style encoder-only) is supported.
-    audio_encdec (Whisper-style encoder-decoder) is still refused: it is a
+  * audio_encoder (Wav2Vec2/HuBERT-style encoder-only) can still be predicted
+    here (dev tools), but it is outside the public support scope: main.py's
+    API does not accept it, so it is never recommended. audio_encdec (Whisper-style encoder-decoder) is still refused: it is a
     different workload that eager_runtime has not been calibrated for.
   * mode: missing -> Generate for decoder_llm / text_encdec (Request E2E:
     Prefill + cache-aware Decode, max_new_tokens default 128), prefill/forward
@@ -22,6 +23,15 @@ Rules:
     target's full Generate result is returned unscaled -- the Prefill vCPU
     ratio is not applied -- marked generate_proxy_status
     "unvalidated_same_gpu_base_target" with a warning.
+  * prediction_complete: False for a Generate Prefill fallback
+    (prediction_scope "generate_prefill_fallback": graph extraction or
+    routing failed, Decode and max_new_tokens not reflected). It stays in the
+    diagnostic response with its failure reason, but a batch curve point
+    built from it is status "incomplete", so recommendation / cost /
+    throughput / SLO never use it.
+  * validated range: every prediction carries `validated_range` and
+    `validation_status` ("within_validated_range" / "outside_validated_range"
+    + a warning) for the conditions the final accuracy check covered.
   * Batch curves (predict_candidate_curves): the same request at every batch
     of recommendation.batch_grid(batch_size) -- the grid points not above the
     user's batch, plus that batch. The user's batch is the largest one
@@ -52,6 +62,82 @@ _EXPLICITLY_UNSUPPORTED_TYPES = {
         "this adapter does not silently remap one onto the other."
     ),
 }
+
+
+# Conditions covered by the final accuracy validation (team final runs,
+# 2026-11-14..25: 470 Eager conditions per GPU, 13 Compiled smoke conditions).
+# Outside them a prediction still runs, but is marked
+# outside_validated_range with a warning.
+VALIDATED_RANGE = {
+    "batch_size": {"min": 1, "max": 128, "measured": [1, 8, 16, 32, 128]},
+    "input_length": {"min": 128, "max": 512, "measured": [128, 256, 512]},
+    "output_length": {"min": 128, "max": 512, "measured": [128, 256, 512]},
+    "resolution": {"min": 128, "max": 512, "measured": [128, 224, 256, 512]},
+    "vit_resolution": {"measured": [224]},
+    "workload_types": ["decoder_llm", "text_encdec", "vision_cls"],
+}
+OUTSIDE_VALIDATED_RANGE_WARNING = (
+    "Input is outside the range covered by the final accuracy validation ({reasons}); "
+    "the prediction is extrapolated and its error has not been measured."
+)
+
+
+def _within(value: Any, spec: Mapping[str, Any]) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    if "min" in spec:
+        return spec["min"] <= value <= spec["max"]
+    return value in spec["measured"]
+
+
+def validated_range_status(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """validation_status of one request against VALIDATED_RANGE (pure)."""
+    workload = payload.get("type")
+    params = payload.get("params") or {}
+    reasons = []
+    if workload not in VALIDATED_RANGE["workload_types"]:
+        reasons.append(f"type={workload}")
+    if not _within(payload.get("batch_size"), VALIDATED_RANGE["batch_size"]):
+        reasons.append(f"batch_size={payload.get('batch_size')}")
+    if workload in GENERATE_WORKLOAD_TYPES:
+        key = "encoder_seq_len" if workload == "text_encdec" else "seq_len"
+        if not _within(params.get(key), VALIDATED_RANGE["input_length"]):
+            reasons.append(f"{key}={params.get(key)}")
+        if effective_mode(payload) == "generate":
+            new_tokens = params.get("max_new_tokens")
+            new_tokens = 128 if new_tokens is None else new_tokens  # service default
+            if not _within(new_tokens, VALIDATED_RANGE["output_length"]):
+                reasons.append(f"max_new_tokens={new_tokens}")
+    elif workload == "vision_cls":
+        resolution = params.get("resolution")
+        config = payload.get("model_config_snapshot") or payload.get("model_config") or {}
+        spec = VALIDATED_RANGE["vit_resolution"] if config.get("model_type") == "vit" else VALIDATED_RANGE["resolution"]
+        if not _within(resolution, spec):
+            reasons.append(f"resolution={resolution}" + (" (ViT validated at 224 only)" if "min" not in spec else ""))
+    return {
+        "validation_status": "outside_validated_range" if reasons else "within_validated_range",
+        "outside_validated_range_reasons": reasons,
+    }
+
+
+def _mark_validation(prediction: dict[str, Any], status: Mapping[str, Any]) -> None:
+    prediction["validated_range"] = VALIDATED_RANGE
+    prediction["validation_status"] = status["validation_status"]
+    if status["outside_validated_range_reasons"]:
+        prediction["outside_validated_range_reasons"] = list(status["outside_validated_range_reasons"])
+        prediction["warnings"] = [
+            *(prediction.get("warnings") or []),
+            OUTSIDE_VALIDATED_RANGE_WARNING.format(reasons=", ".join(status["outside_validated_range_reasons"])),
+        ]
+
+
+def prediction_is_complete(prediction: Mapping[str, Any]) -> bool:
+    """A prediction the service may use for recommendation / cost / throughput / SLO."""
+    return (
+        prediction.get("status") == "ok"
+        and prediction.get("prediction_scope") != "generate_prefill_fallback"
+        and prediction.get("prediction_complete", True) is not False
+    )
 
 
 class UnsupportedRuntimeRequest(ValueError):
@@ -242,9 +328,15 @@ def predict_candidate_runtimes(
                 # throughput = batch_size / median, so it scales inversely.
                 if prediction.get("predicted_throughput_rps") is not None:
                     prediction["predicted_throughput_rps"] /= scale
+        if prediction.get("status") == "ok":
+            prediction["prediction_complete"] = prediction_is_complete(prediction)
         predictions.append(prediction)
+    range_status = validated_range_status(payload)
+    for prediction in predictions:
+        _mark_validation(prediction, range_status)
     succeeded = sum(p.get("status") == "ok" for p in predictions)
     failed = len(predictions) - succeeded
+    incomplete = sum(p.get("status") == "ok" and not prediction_is_complete(p) for p in predictions)
     status = "ok" if succeeded == len(predictions) else ("partial" if succeeded else "error")
     return {
         "status": status,
@@ -254,12 +346,20 @@ def predict_candidate_runtimes(
         "not_installed_targets": not_installed,
         "succeeded": succeeded,
         "failed": failed,
+        # succeeded but diagnostic-only (Generate Prefill fallback)
+        "incomplete": incomplete,
         "predictions": predictions,
     }
 
 
+def _incomplete_reason(prediction: Mapping[str, Any]) -> str:
+    reason = prediction.get("prediction_incomplete_reason") or prediction.get("generate_fallback_reason") or {}
+    detail = f"{reason.get('stage')}: {reason.get('message')}" if isinstance(reason, Mapping) and reason else "unknown"
+    return f"Generate graph extraction/routing failed (Prefill-only fallback, not used): {detail}"
+
+
 _CURVE_FIELDS = ("predicted_median_ms", "predicted_p90_ms", "predicted_throughput_rps", "latency_proxy_of",
-                 "generate_proxy_status", "error_type", "error")
+                 "generate_proxy_status", "validation_status", "error_type", "error")
 
 
 def predict_candidate_curves(
@@ -301,6 +401,16 @@ def predict_candidate_curves(
                 })
                 continue
             point = {"batch": batch, "status": p.get("status")}
+            if p.get("status") == "ok" and not prediction_is_complete(p):
+                # Generate Prefill fallback: kept for diagnosis, never a usable point
+                point.update(
+                    status="incomplete",
+                    prediction_scope=p.get("prediction_scope"),
+                    prediction_complete=False,
+                    error=_incomplete_reason(p),
+                )
+                curves[target].append(point)
+                continue
             point.update({key: p[key] for key in _CURVE_FIELDS if p.get(key) is not None})
             curves[target].append(point)
     return {"batch_grid": grid, "curves": curves, "by_batch": by_batch, "user_batch_runtime": user_batch_runtime}

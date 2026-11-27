@@ -87,7 +87,8 @@ REDUCTION_NAMES = {
 
 SCAN_NAMES = {"cumprod", "cumsum", "logcumsumexp"}
 
-MEMORY_NAMES = {"clone", "contiguous", "copy", "copy_", "to", "type_as"}
+# pad / constant_pad_nd write a padded copy of their input (memory traffic)
+MEMORY_NAMES = {"clone", "constant_pad_nd", "contiguous", "copy", "copy_", "pad", "to", "type_as"}
 
 HEAVY_NAMES = {
     "addmm",

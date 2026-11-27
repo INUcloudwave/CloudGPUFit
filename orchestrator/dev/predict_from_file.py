@@ -43,7 +43,7 @@ from runtime_adapter import predict_candidate_runtimes  # noqa: E402
 from workload_params import validate_params  # noqa: E402
 from xmem_runner import build_xmem_args  # noqa: E402
 
-SUPPORTED_TYPES = {"decoder_llm", "vision_cls", "text_encdec", "audio_encoder"}  # = main.SUPPORTED_TYPES
+SUPPORTED_TYPES = {"decoder_llm", "vision_cls", "text_encdec", "audio_encoder"}  # main.SUPPORTED_TYPES + audio_encoder (dev only, not in the public scope)
 
 
 def run_pipeline(payload, vram_result, instance_catalog):

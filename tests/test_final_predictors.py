@@ -74,13 +74,13 @@ class DecodeRidgeTests(unittest.TestCase):
         self.assertEqual(self.d.ridge_anchors(128, 512), [128, 256, 512, 638])
         self.assertEqual(self.d.ridge_anchors(256, 256), [256, 510])
 
-    def test_profiles_for_four_targets(self):
+    def test_profiles_for_six_targets(self):
         root = ROOT / "orchestrator/eager_runtime"
-        for target in ("g4dn.xlarge", "g5.xlarge", "g6.xlarge", "g6e.xlarge"):
+        for target in ("g4dn.xlarge", "g5.xlarge", "g6.xlarge", "g6e.xlarge", "g7.2xlarge", "g7e.2xlarge"):
             corrector = self.d.corrector_for(str(root), target)
             self.assertIsNotNone(corrector)
             self.assertEqual(corrector.n_rows, 60)       # gpt2 / qwen / tinyllama, 20 rows each
-        self.assertIsNone(self.d.corrector_for(str(root), "g7.2xlarge"))
+        self.assertIsNone(self.d.corrector_for(str(root), "gr6.4xlarge"))
 
     def test_corrector_reproduces_training_fit_shape(self):
         root = ROOT / "orchestrator/eager_runtime"

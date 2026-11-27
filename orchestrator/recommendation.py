@@ -116,7 +116,8 @@ def _points(points: Iterable[Mapping[str, Any]], max_batch: int | None) -> list[
     """Predicted points as {batch, latency_ms, rps}, batch cap applied, sorted."""
     out = []
     for p in points:
-        if p.get("status") != "ok":
+        # "incomplete" (Generate Prefill fallback) and errors are never usable
+        if p.get("status") != "ok" or p.get("prediction_complete") is False:
             continue
         batch = p.get("batch")
         lat = _num(p.get(LATENCY_JUDGEMENT))
@@ -275,7 +276,7 @@ def recommend(
         }
         points = list(curves.get(name) or [])
         row["latency_proxy_of"] = next((p.get("latency_proxy_of") for p in points if p.get("latency_proxy_of")), None)
-        predicted = [p for p in points if p.get("status") == "ok"]
+        predicted = [p for p in points if p.get("status") == "ok" and p.get("prediction_complete") is not False]
         if not predicted:
             row.update(status="no_prediction", reason=next((p.get("error") for p in points if p.get("error")), None))
             rows.append(row)

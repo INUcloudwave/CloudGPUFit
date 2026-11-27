@@ -13,6 +13,7 @@ import fxgraph_reduction_v2 as base
 
 
 MEMORY_CONVERSION_METHODS = {"to", "type_as", "half", "float"}
+PAD_FUNCTIONS = {torch.nn.functional.pad, torch.constant_pad_nd}
 METADATA_METHODS = {"view", "transpose", "permute"}
 
 
@@ -205,6 +206,17 @@ class MemoryAwareFXGraphParser(cache_v3.CacheAwareFXGraphParser):
                         make_memory_node(input_meta, output_meta, method)
                     )
                 )
+
+            if node.op == "call_function" and node.target in PAD_FUNCTIONS:
+                # padding writes a padded copy of its input -> memory traffic
+                # (previously not routed at all, i.e. zero time)
+                input_meta = first_tensor_meta(node.args)
+                output_meta = node.meta.get("tensor_meta")
+                if input_meta is not None and hasattr(output_meta, "shape"):
+                    extra_groups.append(
+                        fusion_group(make_memory_node(input_meta, output_meta, "pad"))
+                    )
+                continue
 
             if node.op == "call_function" and node.target in {
                 torch.bmm,

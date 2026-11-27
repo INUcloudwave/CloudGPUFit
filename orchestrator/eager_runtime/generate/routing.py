@@ -443,10 +443,18 @@ METADATA = {
     "view",
     "wrap_with_set_grad_enabled",
 }
-MEMORY = {"cat", "clone", "contiguous", "copy", "copy_", "repeat", "to", "type_as"}
+# pad / constant_pad_nd write a padded copy of their input: memory traffic.
+MEMORY = {"cat", "clone", "constant_pad_nd", "contiguous", "copy", "copy_", "pad", "repeat", "to", "type_as"}
+# inference-mode dropout is the identity: zero time, not routed
+NO_OP = {"dropout", "feature_dropout", "native_dropout", "alpha_dropout"}
 REDUCTIONS = {
     "argmax": "Reduction",
     "any": "Reduction",
+    # batch norm (inference: per-channel normalize over the batch's spatial
+    # elements) -> the existing Reduction category, as the Eager FX path does
+    "batch_norm": "Reduction",
+    "_native_batch_norm_legit_no_training": "Reduction",
+    "native_batch_norm": "Reduction",
     "cumsum": "Reduction",
     "layer_norm": "LayerNorm",
     "max": "Reduction",
@@ -504,7 +512,7 @@ def eager_groups(
             continue
         name = target_name(node)
         record = None
-        if name == "dropout":
+        if name in NO_OP:
             continue
         if name == "lift_fresh_copy":
             source = node.args[0] if node.args else None

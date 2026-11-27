@@ -12,7 +12,9 @@ Source: 강보석 final validation package `g4dn_final_fixed_validation_v1/apply
     (the validation harness' cache_anchors); Decode time = sum over cache lengths of the piecewise-linear
     interpolation; the request keeps its Prefill / transfer / sync parts unchanged.
 
-Targets without a profile (g7, g7e: not in the package) are left uncorrected.
+Profiles: g4dn, g5, g6, g6e (first package) and g7, g7e (final packages g7_2xlarge_final_fixed_v2 /
+g7e_2xlarge_final_fixed_v2, decode_event_calibration/decode_profile_rows.jsonl, copied unchanged).
+A target without a profile (gr6) is left uncorrected.
 """
 from __future__ import annotations
 
